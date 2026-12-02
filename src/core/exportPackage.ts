@@ -8,6 +8,7 @@ import type { Cue, CueLayout, ProjectDoc } from './types';
 import { FRAME_SIZES } from './types';
 import { describeMeasurement } from './layout';
 import { validateTrack } from './time';
+import { isWordTimingPublishable, wordTimingForExport } from './wordTiming';
 
 export const PACKAGE_FORMAT = 'cc-subtitle-workbench/package';
 export const PACKAGE_SCHEMA_VERSION = 1;
@@ -26,6 +27,8 @@ export interface ExportCue {
     overflow: boolean;
     lines: Array<{ text: string; widthPx: number }>;
   };
+  /** 逐词计时（卡拉OK）；未初始化分词的句子省略该字段 */
+  wordTiming?: ReturnType<typeof wordTimingForExport>;
 }
 
 export interface SubtitlePackage {
@@ -53,10 +56,20 @@ export interface SubtitlePackage {
     overlapAllowed: false;
     adjacentEndpointsAllowed: true;
   };
+  wordTimingRule: {
+    enabled: true;
+    unit: 'integer-ms';
+    highlightCondition: 'word.startMs <= floor(currentTime*1000) < word.endMs 且不在内部停顿内';
+    gapsNeverHighlight: true;
+    speechRecognition: 'none';
+    coverage: 'segments 按字素边界恰好覆盖原文一次';
+  };
   cues: ExportCue[];
   validation: {
     trackIssues: ReturnType<typeof validateTrack>;
     overflowCueIds: string[];
+    /** 逐词计时未解决（pending/未计时/越界/交叠）的句子；未解决映射不发布 */
+    wordTimingIssueCueIds: string[];
     publishable: boolean;
   };
 }
@@ -74,7 +87,12 @@ export function buildExportPackage(input: BuildPackageInput): SubtitlePackage {
 
   const trackIssues = validateTrack(doc.cues, doc.media?.durationMs ?? 0);
   const overflowCueIds = doc.cues.filter((c) => layouts[c.id]?.overflow).map((c) => c.id);
-  const publishable = trackIssues.length === 0 && overflowCueIds.length === 0;
+  // 逐词计时校验：存在未解决映射（pending/未计时/越界/交叠）的句子阻止发布
+  const wordTimingIssueCueIds = doc.cues
+    .filter((c) => c.wordTiming && !isWordTimingPublishable(c.wordTiming, c.startMs, c.endMs))
+    .map((c) => c.id);
+  const publishable =
+    trackIssues.length === 0 && overflowCueIds.length === 0 && wordTimingIssueCueIds.length === 0;
 
   const pkg: SubtitlePackage = {
     format: PACKAGE_FORMAT,
@@ -101,6 +119,14 @@ export function buildExportPackage(input: BuildPackageInput): SubtitlePackage {
       overlapAllowed: false,
       adjacentEndpointsAllowed: true,
     },
+    wordTimingRule: {
+      enabled: true,
+      unit: 'integer-ms',
+      highlightCondition: 'word.startMs <= floor(currentTime*1000) < word.endMs 且不在内部停顿内',
+      gapsNeverHighlight: true,
+      speechRecognition: 'none',
+      coverage: 'segments 按字素边界恰好覆盖原文一次',
+    },
     cues: doc.cues.map((cue) => {
       const layout = layouts[cue.id];
       return {
@@ -110,6 +136,7 @@ export function buildExportPackage(input: BuildPackageInput): SubtitlePackage {
         durationMs: cue.endMs - cue.startMs,
         text: cue.text,
         source: cue.source,
+        ...(cue.wordTiming ? { wordTiming: wordTimingForExport(cue.wordTiming) } : {}),
         layout: {
           lineCount: layout?.lineCount ?? 0,
           maxLines: doc.settings.maxLines,
@@ -118,7 +145,7 @@ export function buildExportPackage(input: BuildPackageInput): SubtitlePackage {
         },
       };
     }),
-    validation: { trackIssues, overflowCueIds, publishable },
+    validation: { trackIssues, overflowCueIds, wordTimingIssueCueIds, publishable },
   };
   return pkg;
 }

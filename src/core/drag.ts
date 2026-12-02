@@ -14,6 +14,7 @@
  */
 import type { Cue, Ms } from './types';
 import { sortCuesByStart, validateTrack } from './time';
+import { shiftWordTiming } from './wordTiming';
 
 export type DragStrategy = 'clamp' | 'cascade';
 
@@ -150,7 +151,8 @@ export function planClampDrag(
 
   const resultCues = ordered.map((c) => {
     const t = timeMap.get(c.id);
-    return t ? { ...c, startMs: t.start, endMs: t.end } : c;
+    // 整句平移：逐词计时（含停顿标记）整体等距偏移，相对关系完全不变
+    return t ? { ...c, startMs: t.start, endMs: t.end, ...(c.wordTiming ? { wordTiming: shiftWordTiming(c.wordTiming, t.start - c.startMs) } : {}) } : c;
   });
 
   // 防御性校验：夹紧结果必须合法
@@ -231,7 +233,7 @@ export function planCascadeDrag(
 
   const resultCues = ordered.map((c) => {
     const t = timeMap.get(c.id);
-    return t ? { ...c, startMs: t.start, endMs: t.end } : c;
+    return t ? { ...c, startMs: t.start, endMs: t.end, ...(c.wordTiming ? { wordTiming: shiftWordTiming(c.wordTiming, t.start - c.startMs) } : {}) } : c;
   });
 
   const issues = validateTrack(resultCues, mediaDurationMs);

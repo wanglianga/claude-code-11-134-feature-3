@@ -5,6 +5,11 @@
 支持本地视频导入、代码生成带时间标记的测试画面、文字/时间编辑、字素级拆分、
 相邻合并、撤销重做、IndexedDB 工程恢复，以及导出本题规定的 JSON 字幕包。
 
+**逐词计时（卡拉OK）**：一句字幕里哪个词正在说由编辑者手工对准，绝不按字符长度平均分配整句时长、
+不做语音识别。原文按完整字素边界划为带稳定身份的连续词片（词与显式空白段），全部原文恰好覆盖一次；
+每个词有严格正时长的整数毫秒半开区间，按词序不交叠、允许静默间隙且全部位于父字幕范围；
+媒体时刻只高亮实际命中的词，间隙/停顿不亮任何词。
+
 技术栈：**React 18 + TypeScript（strict）+ Vite 5 + Canvas 2D + HTMLMediaElement + IndexedDB + Vitest**。
 无后端、无账号、无外部服务；所有数据只保存在本机浏览器。
 
@@ -27,7 +32,7 @@ npm run build
 # 4. 本地预览生产包（http://localhost:4173）
 npm run preview
 
-# 5. 核心逻辑单元测试（Vitest，纯函数，58 个用例）
+# 5. 核心逻辑单元测试（Vitest，纯函数，94 个用例）
 npm test            # 单次运行
 npm run test:watch # 监听模式
 
@@ -64,7 +69,10 @@ docker compose up --build
   | B | `cue-B` | `[2000, 3000)` | `B 句：两秒位置的标记` |
 
 - 也可点击 **「🎞️ 生成测试画面」** 只生成 5000ms 标记视频；或 **「📁 导入本地视频」** 选择任意浏览器可播放的 mp4/webm/mov（视频 Blob 同样存入 IndexedDB）。
-- 自动化验证钩子：页面控制台/Playwright 内可使用 `window.__WB__`（`getState / getVisibleCueId / seek / drag / split / mergeNext / exportPackage / undo ...`），仅供本机验证。
+- **「🎤 逐词示例」**（欢迎页/顶栏）载入逐词计时夹具：整句 `[0,2000)`、原文 `A B`，
+  词 A `[0,500)`、**显式空白段 `[500,800)`（静默空档，带独立身份、永不高亮）**、词 B `[800,1600)`，
+  句尾 `[1600,2000)` 也是静默。可直接验证 t=500/700 无高亮、t=800 亮 B，并在右侧「逐词计时」面板拖动空档边界。
+- 自动化验证钩子：页面控制台/Playwright 内可使用 `window.__WB__`（`getState / getVisibleCueId / seek / drag / split / mergeNext / exportPackage / wtInit / wtGet / wtSetRange / wtApplyBoundaries / wtMoveBoundary / wtSplit / wtMerge / wtHighlightAt / wtValidate / wtCapturePreview / wtIsPreviewStale / undo ...`），仅供本机验证。
 
 ## 4. 本题规则的实现位置与行为约定
 
@@ -123,7 +131,38 @@ docker compose up --build
   重读工程/换字体会**重新测量**，包内 `measurement.note` 明确不承诺跨字体像素完全一致。
 - 导出前做轨道校验 + 行数超限校验，`validation.publishable=false` 时阻止下载。
 
-### 4.6 JSON 字幕包结构（`format: "cc-subtitle-workbench/package"`, `schemaVersion: 1`）
+### 4.6 逐词计时 / 卡拉OK（`src/core/wordTiming.ts`、`src/components/WordTimingPanel.tsx`、`SubtitleCanvas.tsx`）
+
+- **分词与身份**：选中一句后点「按字素边界分词」，原文按 `Intl.Segmenter` 字素边界切成有序词片：
+  `word`（可高亮）与 `space`（显式空白段，空格/制表/换行，永不高亮）。词片字素区间首尾相接，
+  拼接后与原文逐字素相等——**原文恰好被覆盖一次**（`assertTextCoverage` 防御性校验）。每个词片有稳定 id。
+- **两种等价表示，开发者可任选**：
+  - **逐片显式区间**：每个词片单独编辑 `[startMs,endMs)`，**可以直接留静默空档**；编辑时核相邻关系，
+    与已计时邻居交叠即拒绝，绝不伸长相邻词去填沉默。
+  - **递增边界数组**：长度为词片数 + 1、整数严格递增、整体位于父句内，一次派生全部区间（共享边界）。
+    共享边界拖动同时更新左片出点/右片入点；词始终保持严格正时长，空白段可被压到零长度。
+    当词片间出现无词片承担的空档时，边界数组表示自动不可用（`getBoundaryArray` 返回 null）——
+    **沉默必须建成带身份的独立无高亮段，不能伪造全程连续**。
+- **高亮规则**：`highlightedSegmentAt` 是唯一权威——词满足 `startMs <= t < endMs` 才高亮；
+  半开出点即灭；静默间隙、空白段、未计时词一律返回 null；合并保留的词内部停顿（`pauses`）命中时也不高亮。
+  Canvas 按排版引擎输出的逐字素落位（`detailedLines`）对命中词片覆盖的字素换高亮色，其余字素保持原色。
+- **拆词**：必须由用户同时给出**严格内部字素边界**与**严格内部整数毫秒时刻**，左片保留原 id、右片新 id，
+  两片在拆分时刻连续。**合词**：仅允许相邻词（中间至多一个空白段，空白被吸收进合并词）；
+  若两词间有静默，静默保留为词内部 `pauses` 停顿标记，命中停顿时不高亮，不伪造成连续高亮。
+- **文字变更的身份复用**：改字后只复用「身份与文本均未变」且前后缀位置一致的词片时标；
+  变化范围重新分词为未计时词片并把整句置 `pending`（`pendingRange` 标出待处理字素区间）。
+  **重复同词不会因文字相同就继承另一处的时标**。
+- **联动一致性**：父句入出点缩短 → 词片夹紧到新范围，被裁剪/越界者进入待计时且阻止发布；
+  整句拖动（clamp/cascade）→ 词片与停顿标记整体等距偏移；句拆分 → 词时标沿同一字素边界/时刻切开；
+  句合并 → 两段词片保留身份与绝对时标，接缝 `\n` 建为显式空白段。
+- **未解决映射不发布**：`pending`、未计时词、越界、交叠都会进入导出包
+  `validation.wordTimingIssueCueIds` 并使 `publishable=false`，导出按钮被拦截。
+- **旧预览晚到**：`window.__WB__.wtCapturePreview` 捕获带修订号的预览令牌，文档再提交后
+  `wtIsPreviewStale` 判定旧令牌过期；过期预览不得发布，发布只认当前修订快照。
+- 面板内词片条按父句时间比例渲染词（蓝）/空白（斜纹）/命中（金黄），边界手柄可真实鼠标拖动；
+  时间轴字幕块内有同源的词片迷你条，媒体播放时命中 pip 与 Canvas 高亮同步。
+
+### 4.7 JSON 字幕包结构（`format: "cc-subtitle-workbench/package"`, `schemaVersion: 1`）
 
 ```jsonc
 {
@@ -147,16 +186,35 @@ docker compose up --build
     "visibleCondition": "startMs <= floor(currentTime*1000) < endMs",
     "trackCount": 1, "overlapAllowed": false, "adjacentEndpointsAllowed": true
   },
+  "wordTimingRule": {
+    "enabled": true,
+    "unit": "integer-ms",
+    "highlightCondition": "word.startMs <= floor(currentTime*1000) < word.endMs 且不在内部停顿内",
+    "gapsNeverHighlight": true,
+    "speechRecognition": "none",
+    "coverage": "segments 按字素边界恰好覆盖原文一次"
+  },
   "cues": [
     {
-      "id": "cue-A", "startMs": 0, "endMs": 1000, "durationMs": 1000,
-      "text": "A 句：从零毫秒开始",
+      "id": "cue-K", "startMs": 0, "endMs": 2000, "durationMs": 2000,
+      "text": "A B",
       "source": { "kind": "original" },
+      "wordTiming": {
+        "status": "resolved",
+        "segments": [
+          { "id": "wseg-k-a", "kind": "word", "text": "A", "graphemeStart": 0, "graphemeEnd": 1,
+            "startMs": 0, "endMs": 500, "durationMs": 500, "timed": true },
+          { "id": "wseg-k-gap", "kind": "space", "text": " ", "graphemeStart": 1, "graphemeEnd": 2,
+            "startMs": 500, "endMs": 800, "durationMs": 300, "timed": true },
+          { "id": "wseg-k-b", "kind": "word", "text": "B", "graphemeStart": 2, "graphemeEnd": 3,
+            "startMs": 800, "endMs": 1600, "durationMs": 800, "timed": true }
+        ]
+      },
       "layout": { "lineCount": 1, "maxLines": 2, "overflow": false,
-                  "lines": [ { "text": "A 句：从零毫秒开始", "widthPx": 512.3 } ] }
+                  "lines": [ { "text": "A B", "widthPx": 512.3 } ] }
     }
   ],
-  "validation": { "trackIssues": [], "overflowCueIds": [], "publishable": true }
+  "validation": { "trackIssues": [], "overflowCueIds": [], "wordTimingIssueCueIds": [], "publishable": true }
 }
 ```
 
@@ -169,9 +227,10 @@ src/
     time.ts        currentTime→ms、可见性、轨道校验、坐标换算、时间码
     grapheme.ts    Intl.Segmenter 字素切分与边界拆分
     layout.ts      贪心断行 + ASCII 词超长逐字素拆 + 超限标记
-    drag.ts        clamp / cascade 两路拖动规划与预演
-    cues.ts        入出点编辑、拆分、合并、删除、新增、修订号
-    exportPackage.ts  JSON 字幕包构建与下载
+    drag.ts        clamp / cascade 两路拖动规划与预演（词时标随整句等距偏移）
+    wordTiming.ts  逐词计时：分词/覆盖校验/显式区间/边界数组/拆词/合词/停顿/身份复用/高亮/导出
+    cues.ts        入出点编辑、拆分、合并、删除、新增、修订号（联动词时标）
+    exportPackage.ts  JSON 字幕包构建与下载（未解决词时标阻止发布）
     sample.ts      5000ms A/B 规范示例与空白工程
     testPattern.ts Canvas 时间标记画面绘制 + MediaRecorder 生成 + Canvas 测量器
     uid.ts
@@ -181,12 +240,12 @@ src/
   lib/layouts.ts            共享测量器 + 按文档计算布局（预览/导出同路径）
   storage/idb.ts            IndexedDB kv / blobs 存储
   components/       Header / WelcomeOverlay / PlayerStage / SubtitleCanvas /
-                    Transport / Timeline / CueList / CueEditor / SettingsPanel /
+                    Transport / Timeline / CueList / CueEditor / WordTimingPanel / SettingsPanel /
                     DragPreviewDialog / SplitDialog / ToastStack
   App.tsx          接线、快捷键、导出快照、window.__WB__ 验证钩子
   main.tsx         入口（引入内置 Noto Sans SC 400/700）
   styles.css
-test/              Vitest：time / grapheme / layout / drag / cues / export（58 用例）
+test/              Vitest：time / grapheme / layout / drag / cues / export / wordTiming（92 用例）
 e2e/browser-check.mjs  真实浏览器 Playwright 验证脚本（可选，见下）
 Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 ```
@@ -201,7 +260,7 @@ Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 npm test
 ```
 
-实际结果：**6 个测试文件、58 个用例全部通过**，覆盖：
+实际结果：**7 个测试文件、94 个用例全部通过**，覆盖：
 
 - `floorCurrentTimeMs` 取整与非法值；`start<=t<end` 在 999/1000/2000/3000 的可见性；
   相邻端点允许、重叠/负时间/end<=start/超媒体/非整数校验。
@@ -209,16 +268,22 @@ npm test
 - 贪心断行装满、硬换行、ASCII 词整词换行、ASCII 词宽过整行逐字素拆、
   超长词与 CJK 混排填充、组合簇不拆、超 maxLines 标记 overflow 且不删字。
 - **规范样例两路拖动数值**：夹紧 A→[1000,2000)/B 不变；联动 A→[2500,3500)/B→[3500,4500)；
-  媒体末端溢出整次拒绝；只向后；联动链遇未碰撞句停止；越界链拒绝；来源字段保留。
+  媒体末端溢出整次拒绝；只向后；联动链遇未碰撞句停止；越界链拒绝；来源字段保留；
+  带逐词计时的句被拖动时词片与停顿标记整体等距偏移、相对关系不变。
 - 拆分双约束与来源关系；合并相邻/连续性/换行连接原文；时间编辑校验；新增句夹紧。
 - 导出包 schema、修订快照与后续编辑解耦、超限/重叠 `publishable=false`、JSON 稳定与字体测量说明。
+- **逐词计时（wordTiming，35 用例）**：字素边界分词与原文恰好覆盖；规范夹具 t=500/700 无高亮、t=800 亮 B；
+  拖空档右边界到 900 后空档 `[500,900)`、B `[900,1600)`；显式区间留空档/交叠拒绝/零时长拒绝；
+  边界数组长度/严格递增/越界校验与空档时不可表示；共享边界拖动与词严格正时长；
+  拆词双约束与稳定身份；合词静默保留为停顿标记且停顿不高亮；改字身份复用、重复同词不继承、
+  后缀字素平移；父句缩短夹紧/pending/阻止发布；拆分合并往返覆盖；整句平移等距；导出词时标与未解决拦截。
 
 ### 6.2 类型检查与构建
 
 ```bash
 npm run typecheck   # tsc -b，strict + noUnusedLocals，实际通过（exit 0）
 npm run build       # tsc -b && vite build，实际成功：dist/ 产出 index.html、
-                    # assets/index-*.js（约 208 kB / gzip 70 kB）、CSS 与 Noto Sans SC 子集字体
+                    # assets/index-*.js（约 244 kB / gzip 79 kB）、CSS 与 Noto Sans SC 子集字体
 ```
 
 ### 6.3 真实浏览器验证（Playwright + Chromium headless-shell）
@@ -229,8 +294,8 @@ headless-shell 二进制从 Playwright 官方 CDN 下载），对 `npm run previ
 运行仓库内 `e2e/browser-check.mjs`（该脚本不进入项目 dependencies）。
 
 **实际运行记录（2026-12-02，Debian 12 容器 / Node 22.14 / Chromium 131 headless-shell）：
-仓库脚本 `e2e/browser-check.mjs` 一次跑通 `46/46 PASS、退出码 0`**，截图与导出包保存在
-`/tmp/wb-e2e/shots-final/`（9 张过程截图 + `export-package.json`）。覆盖结论：
+仓库脚本 `e2e/browser-check.mjs` 跑通 `90/90 PASS、退出码 0`**，截图保存在
+`/tmp/wb-e2e/shots-final4/`（含卡拉OK高亮 `10-karaoke-b-highlight.png`、逐词面板 `11-karaoke-panel.png`）。覆盖结论：
 
 - 欢迎页/一键示例：MediaRecorder 真实生成 5000ms 时间标记 WebM 并载入 A/B；字体就绪态翻转；
   t=0 Canvas 字幕非透明像素 42748，t=1000 恰好出点时 Canvas 像素归零、句表无 active 行。
@@ -250,10 +315,26 @@ headless-shell 二进制从 Playwright 官方 CDN 下载），对 `npm run previ
   合并句断行布局为 `["café","世界"]`。
 - 工程恢复：刷新后出现恢复卡片，恢复后字幕文本（含 `\n` 合并句）与媒体 Blob（IndexedDB）均还原、时长正确；
   恢复后新增字幕→修订 +1，撤销按钮回退条数与修订；全程浏览器控制台无未预期错误。
+- **逐词计时（本轮新增 44 项，共 90 项全通过）**：
+  - 「🎤 逐词示例」载入即 `A[0,500)/空白[500,800)/B[800,1600)`；t=499 亮 A、**t=500/700 无高亮**、
+    **t=800 精确亮 B**、t=1600 句尾静默无高亮；Canvas `data-active-segment`、`getState().activeSegmentId`
+    与时间轴迷你条命中 pip 三处同源。
+  - API 与**真实鼠标**拖动共享边界：空档右边界拖到 900/1000 后空档与 B 区间精确联动、B 结束保持 1600，
+    修改后 t=899 仍静默、t=900 才亮 B（过程中发现 Toast 浮层截走指针事件的真实缺陷，已把提示层改为
+    `pointer-events:none`、边界拖动监听挂到 window 修复）。
+  - 显式区间留空档不伸长邻居、交叠被拒绝；含空档时边界数组输入禁用，恢复连续后可一次派生；非严格递增被拒绝。
+  - 改字 `A B→hello world` 后整句 pending；边界数组重新计时→拆词 `he/llo` 在 300ms 连续且左片身份稳定；
+    非内部字素边界被拒绝；A/B 合并后词内保留 `pauses:[500,800)`，t=500/700 不高亮、t=800 仍亮合并词。
+  - 身份复用：`A B→A C` 保留 A 的身份时标、C 为新身份未计时；`A B→B X` 句首 B **不继承**另一处 B 的时标；
+    `café 世界 alpha` 等组合字符/跨词粘贴后词片拼接恰好覆盖原文一次；删词 `A B→A` 后剩余词身份时标不变。
+  - 父句缩短到 1000ms → 词时标 pending、`wtValidate` 报告问题、导出 `publishable=false` 且列入
+    `wordTimingIssueCueIds`；重新解决后导出包含 3 段词时标与 `wordTimingRule`（`speechRecognition:'none'`）。
+  - 旧预览晚到：修订变化后旧预览令牌 `wtIsPreviewStale=true`；刷新恢复后词片 id/区间/status 完整还原。
 
 > 说明：E2E 首次运行曾暴露一个真实初始化缺陷——启动 loading 早返回导致 `<video>` 晚于播放器事件
 > 监听挂载，`loadedmetadata/seeked` 未绑定（定位态不清除、时长不更新）。已修复为「主树常驻 + 启动屏覆盖层」，
-> 并加固无 source 时的 seek 守卫；修复后上述 46 项全部通过。这也是坚持做真实浏览器验证的价值。
+> 并加固无 source 时的 seek 守卫；本轮逐词计时又修复了 Toast 浮层遮挡导致边界拖动手势被截走的问题。
+> 这也是坚持做真实浏览器验证的价值。
 
 运行方式（在项目外或安装可选依赖后）：
 
@@ -263,7 +344,7 @@ npm run preview
 # 终端 B（可选 E2E 依赖；脚本不进入项目 dependencies）
 mkdir -p /tmp/wb-e2e && cd /tmp/wb-e2e && npm i playwright@1.49.1
 npx playwright install chromium          # 若官方 CDN 慢，可设 PLAYWRIGHT_DOWNLOAD_HOST 镜像
-node /workspace/134/e2e/browser-check.mjs
+node /workspace/134-feature-3/e2e/browser-check.mjs
 # 若 Chromium 缺系统库且无 root，可参考上文解压 deb + LD_LIBRARY_PATH 的方式，
 # 或直接在有完整桌面库的环境 / Docker 中运行。
 ```
@@ -279,6 +360,11 @@ node /workspace/134/e2e/browser-check.mjs
 7. **拖动冲突**：载入示例拖 A 到 2500，先看预演表；默认夹紧提交得 A[1000,2000)；重载示例再拖并切「联动推送」得 A[2500,3500)/B[3500,4500)。
 8. **超限阻止发布**：把最大行数调到 1 或加长文字，Canvas 红框、导出被拦截并提示具体句；恢复后可导出。
 9. **工程恢复**：编辑后刷新页面，出现恢复卡片，恢复后字幕、样式与视频都在。
+10. **逐词卡拉OK**：载入「🎤 逐词示例」，t=500/700 画面与时间轴均无词高亮、t=800 B 变金黄；
+    在右侧面板把空档右边界拖到 900，验证空档变 `[500,900)`、B 变 `[900,1600)` 且结束仍是 1600。
+11. **静默不被填平**：显式把某词入点拖后制造空档，导出的词区间保持该空档；尝试交叠编辑会被拒绝。
+12. **改字身份**：把 `A B` 改成 `A C`，A 的时标保留、C 进入待计时且导出被拦截；重新计时后恢复可发布。
+13. **合词停顿**：合并 A/B 后词内出现 `[500,800)` 停顿标记，播放到停顿时该词不高亮（不是全程常亮）。
 
 ---
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Cue, ProjectDoc } from '../core/types';
 import { pointerXToMs } from '../core/time';
 import { planDragBundle, type DragPlanBundle } from '../core/drag';
+import { highlightedSegmentAt } from '../core/wordTiming';
 
 interface TimelineProps {
   doc: ProjectDoc;
@@ -265,6 +266,31 @@ export function Timeline({
                 <span className="cue-block-time">{cue.startMs}–{cue.endMs}</span>
                 <span className="cue-block-text">{cue.text.replace(/\n/g, ' ⏎ ')}</span>
               </div>
+              {cue.wordTiming && (
+                <div className="cue-word-strip" data-testid="cue-word-strip" data-cue-id={cue.id}>
+                  {cue.wordTiming.segments.map((seg) => {
+                    const hit = highlightedSegmentAt(cue.wordTiming!, timeMs)?.id === seg.id;
+                    const span = cue.endMs - cue.startMs;
+                    const left = ((seg.startMs - cue.startMs) / span) * 100;
+                    const width = ((seg.endMs - seg.startMs) / span) * 100;
+                    return (
+                      <span
+                        key={seg.id}
+                        className={[
+                          'cue-word-pip',
+                          seg.kind === 'space' ? 'pip-space' : 'pip-word',
+                          hit ? 'pip-hit' : '',
+                          seg.kind === 'word' && !seg.timed ? 'pip-untimed' : '',
+                        ].join(' ')}
+                        style={{ left: `${left}%`, width: `${Math.max(0.4, width)}%` }}
+                        title={`${seg.kind === 'space' ? '空白段' : '词'}「${seg.text}」[${seg.startMs},${seg.endMs})`}
+                        data-seg-id={seg.id}
+                        data-testid="cue-word-pip"
+                      />
+                    );
+                  })}
+                </div>
+              )}
               <div
                 className="edge-handle edge-end"
                 data-testid="edge-end"

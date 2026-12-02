@@ -76,6 +76,62 @@ export type CueSource =
     }
   | { kind: 'merge'; childIds: string[] };
 
+/**
+ * 逐词计时（卡拉OK）。
+ * 一条字幕的原文按完整字素边界被切成有序词片序列：词（word）可高亮，
+ * 空白段（space，含空格/制表/换行）永不高亮；所有词片拼接恰好等于原文一次。
+ * 时间一律为绝对整数毫秒，与父字幕 startMs/endMs 同一坐标系。
+ */
+export type WordSegmentKind = 'word' | 'space';
+
+/** 词内部静默停顿（由带静默的相邻词合并保留）；命中停顿区间时该词不高亮。 */
+export interface WordPauseMark {
+  startMs: Ms;
+  endMs: Ms;
+}
+
+export interface WordSegment {
+  id: string;
+  kind: WordSegmentKind;
+  /** 该片对应的原文子串（非空；与字素区间切片一致） */
+  text: string;
+  /** 在父字幕字素数组中的起始字素索引（含） */
+  graphemeStart: number;
+  /** 在父字幕字素数组中的结束字素索引（不含） */
+  graphemeEnd: number;
+  /** 入点（含），整数毫秒；timed=false 时占位为父句入点、不参与高亮与发布 */
+  startMs: Ms;
+  /** 出点（不含）；空白段允许 startMs===endMs（零长度显式空白），词必须严格正时长 */
+  endMs: Ms;
+  /** false = 文本变更/父句缩短后等待重新计时的词片，未解决前阻止发布 */
+  timed: boolean;
+  /** 词内部静默停顿（合并相邻词且中间有静默时保留，绝不伪造成连续高亮） */
+  pauses?: WordPauseMark[];
+}
+
+export interface WordTimingIssue {
+  code:
+    | 'untimed'
+    | 'not-integer'
+    | 'out-of-parent'
+    | 'word-zero-duration'
+    | 'overlap'
+    | 'coverage'
+    | 'pending';
+  message: string;
+  segmentId?: string;
+}
+
+/** 一句字幕的逐词计时文档；segments 按字素顺序排列并恰好覆盖原文一次。 */
+export interface WordTiming {
+  cueId: string;
+  segments: WordSegment[];
+  /** resolved = 全部词片已计时且校验通过；pending = 存在待重新分词/计时区域 */
+  status: 'resolved' | 'pending';
+  /** 待处理区域（字素区间，供 UI 高亮提示） */
+  pendingRange?: { graphemeStart: number; graphemeEnd: number };
+}
+
 export interface Cue {
   id: string;
   /** 入点（含），整数毫秒，>= 0 */
@@ -85,6 +141,8 @@ export interface Cue {
   /** 原文；合并句以 '\n' 连接两段原文，绝不丢弃字符 */
   text: string;
   source: CueSource;
+  /** 逐词计时（卡拉OK）；未初始化分词时为 undefined */
+  wordTiming?: WordTiming;
 }
 
 export type MediaKind = 'generated-pattern' | 'imported' | 'sample';
@@ -119,6 +177,21 @@ export interface LayoutLine {
   width: number;
 }
 
+/** 排版后实际落位的单个字素（全局字素索引，供逐词卡拉OK着色） */
+export interface PlacedGlyph {
+  /** 在整句字素数组中的全局索引 */
+  graphemeIndex: number;
+  grapheme: string;
+  /** 该行内的实测宽度 */
+  width: number;
+  isSpace: boolean;
+}
+
+/** 带逐字素落位信息的行（行首丢弃/行尾裁掉的空白不在 glyphs 内） */
+export interface DetailedLine extends LayoutLine {
+  glyphs: PlacedGlyph[];
+}
+
 export interface CueLayout {
   cueId: string;
   /** 字素数组（Intl.Segmenter grapheme） */
@@ -136,6 +209,8 @@ export interface CueLayout {
   fontReady: boolean;
   /** 实际用于测量的 canvas font 字符串 */
   fontString: string;
+  /** 逐字素落位（与 lines 同源；卡拉OK高亮按全局字素索引取色） */
+  detailedLines: DetailedLine[];
 }
 
 export const DEFAULT_SETTINGS: DisplaySettings = {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ProjectDoc } from '../core/types';
+import type { ProjectDoc, WordSegment } from '../core/types';
 import { DEFAULT_SETTINGS, FRAME_SIZES } from '../core/types';
 import { visibleCueAt } from '../core/time';
 import type { PlayerController } from '../hooks/usePlayer';
@@ -11,6 +11,7 @@ interface PlayerStageProps {
   doc: ProjectDoc | null;
   layouts: Record<string, CueLayout>;
   mediaUrl: string | null;
+  highlightedSegment: WordSegment | null;
 }
 
 interface Rect {
@@ -30,7 +31,7 @@ export function containRect(stageW: number, stageH: number, videoW: number, vide
   return { x: (stageW - width) / 2, y: (stageH - height) / 2, width, height };
 }
 
-export function PlayerStage({ player, doc, layouts, mediaUrl }: PlayerStageProps) {
+export function PlayerStage({ player, doc, layouts, mediaUrl, highlightedSegment }: PlayerStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [videoSize, setVideoSize] = useState({ width: 0, height: 0 });
@@ -91,7 +92,14 @@ export function PlayerStage({ player, doc, layouts, mediaUrl }: PlayerStageProps
           preload="metadata"
           data-testid="video-element"
         />
-        <SubtitleCanvas frame={frame} settings={settings} layout={layout} visible={visible} cssRect={cssRect} />
+        <SubtitleCanvas
+          frame={frame}
+          settings={settings}
+          layout={layout}
+          visible={visible}
+          highlightedSegment={highlightedSegment}
+          cssRect={cssRect}
+        />
 
         {player.seeking && (
           <div className="seeking-badge" data-testid="seeking-badge" role="status">

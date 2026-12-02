@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Header } from './components/Header';
 import { PlayerStage } from './components/PlayerStage';
 import { Transport } from './components/Transport';
@@ -29,7 +29,20 @@ import { planDragBundle, assertPlanCommittable, type DragPlanBundle, type DragSt
 import { buildExportPackage, downloadPackage } from './core/exportPackage';
 import { computeLayouts } from './lib/layouts';
 import { visibleCueAt, sortCuesByStart } from './core/time';
-import type { DisplaySettings, MediaInfo, ProjectDoc } from './core/types';
+import {
+  applyBoundaryArray,
+  highlightedSegmentAt,
+  mergeAdjacentWords,
+  moveSharedBoundary,
+  retimeForTextChange,
+  setSegmentRange,
+  splitWordSegment,
+  tokenizeWords,
+  validateWordTiming,
+} from './core/wordTiming';
+import { WordTimingPanel, type WordTimingHandlers } from './components/WordTimingPanel';
+import { createKaraokeSampleDoc } from './core/sample';
+import type { Cue, DisplaySettings, MediaInfo, ProjectDoc, WordTiming } from './core/types';
 
 export default function App() {
   const store = useProjectStore();
@@ -256,7 +269,16 @@ export default function App() {
       const doc = store.docRef.current;
       if (!doc) return;
       store.commitPatch(
-        { cues: doc.cues.map((c) => (c.id === cueId ? { ...c, text } : c)) },
+        {
+          cues: doc.cues.map((c) => {
+            if (c.id !== cueId) return c;
+            // 文字变更：只复用身份与文本均未变的词片，变化范围重新分词并进入待计时
+            const wordTiming = c.wordTiming
+              ? retimeForTextChange(c.wordTiming, text, c.startMs)
+              : undefined;
+            return { ...c, text, ...(wordTiming ? { wordTiming } : {}) };
+          }),
+        },
         { coalesceKey: `text:${cueId}` },
       );
     },
@@ -285,6 +307,107 @@ export default function App() {
     },
     [handleTimeCommit, player.timeRef, store],
   );
+
+  // ---- 逐词计时（卡拉OK）----
+  /** 对一句字幕执行纯函数变换并原子提交；失败返回错误字符串。 */
+  const commitTiming = useCallback(
+    (cueId: string, mutate: (timing: WordTiming, cue: Cue) => WordTiming | string): string | null => {
+      const doc = store.docRef.current;
+      const cue = doc?.cues.find((c) => c.id === cueId);
+      if (!doc || !cue?.wordTiming) return '该句尚未初始化逐词计时';
+      const result = mutate(cue.wordTiming, cue);
+      if (typeof result === 'string') return result;
+      store.commitPatch({
+        cues: doc.cues.map((c) => (c.id === cueId ? { ...c, wordTiming: result } : c)),
+      });
+      return null;
+    },
+    [store],
+  );
+
+  const handleWordSetRange = useCallback(
+    (cueId: string, segmentId: string, patch: { startMs?: number; endMs?: number }): string | null =>
+      commitTiming(cueId, (timing, cue) => {
+        const r = setSegmentRange(timing, segmentId, patch, cue.startMs, cue.endMs);
+        return r.ok && r.timing ? r.timing : r.error ?? '区间不合法';
+      }),
+    [commitTiming],
+  );
+
+  const wordHandlers: WordTimingHandlers = useMemo(
+    () => ({
+      onInit: (cueId) => {
+        const doc = store.docRef.current;
+        const cue = doc?.cues.find((c) => c.id === cueId);
+        if (!doc || !cue) return;
+        store.commitPatch({
+          cues: doc.cues.map((c) =>
+            c.id === cueId ? { ...c, wordTiming: tokenizeWords(c.text, cueId) } : c,
+          ),
+        });
+        store.toast('已按字素边界分词：词片与空白段均带稳定身份，请手工逐词对准毫秒区间', 'success');
+      },
+      onSetRange: handleWordSetRange,
+      onApplyBoundaries: (cueId, boundaries) =>
+        commitTiming(cueId, (timing, cue) => {
+          const r = applyBoundaryArray(timing, boundaries, cue.startMs, cue.endMs);
+          return r.ok && r.timing ? r.timing : r.error ?? '边界数组不合法';
+        }),
+      onMoveBoundary: (cueId, boundaryIndex, ms) =>
+        commitTiming(cueId, (timing, cue) => {
+          const r = moveSharedBoundary(timing, boundaryIndex, ms, cue.startMs, cue.endMs);
+          return r.ok && r.timing ? r.timing : r.error ?? '边界拖动不合法';
+        }),
+      onSplitWord: (cueId, segmentId, graphemeOffset, splitMs) =>
+        commitTiming(cueId, (timing, cue) => {
+          const r = splitWordSegment(timing, segmentId, graphemeOffset, splitMs, cue.startMs, cue.endMs);
+          return r.ok && r.timing ? r.timing : r.error ?? '拆词失败';
+        }),
+      onMergeWords: (cueId, firstId, secondId) =>
+        commitTiming(cueId, (timing) => {
+          const r = mergeAdjacentWords(timing, firstId, secondId);
+          return r.ok && r.timing ? r.timing : r.error ?? '合词失败';
+        }),
+      onEdgeFromPlayer: (cueId, segmentId, edge) => {
+        const t = player.timeRef.current;
+        const err = handleWordSetRange(cueId, segmentId, edge === 'start' ? { startMs: t } : { endMs: t });
+        if (err) store.toast(`无法取当前时刻：${err}`, 'error');
+        else store.toast(`词片${edge === 'start' ? '入点' : '出点'}已设为 ${t}ms`, 'success');
+      },
+    }),
+    [commitTiming, handleWordSetRange, player.timeRef, store],
+  );
+
+  const handleLoadKaraokeSample = useCallback(async () => {
+    setBusy(true);
+    setBusyLabel('准备逐词计时示例（生成/读取 5000ms 标记画面）…');
+    try {
+      let url: string;
+      const cached = await loadMediaBlob(SAMPLE_BLOB_KEY).catch(() => null);
+      if (cached) {
+        url = URL.createObjectURL(cached);
+      } else {
+        const pattern = await generatePatternVideo({
+          durationMs: 5000,
+          onProgress: (r) => setBusyLabel(`录制规范示例画面 ${Math.round(r * 100)}%`),
+        });
+        url = pattern.url;
+        await saveMediaBlob(SAMPLE_BLOB_KEY, pattern.blob).catch(() => undefined);
+      }
+      adoptMediaUrl(url);
+      store.loadDocument(createKaraokeSampleDoc());
+      setRecoveryDoc(null);
+      setSelectedId(null);
+      setDragBundle(null);
+      setSplitCueId(null);
+      store.toast('逐词计时示例已载入：A[0,500)、静默[500,800)、B[800,1600)；试试拖动空档右边界', 'success');
+    } catch (err) {
+      store.toast(`载入逐词示例失败：${(err as Error).message}`, 'error');
+    } finally {
+      setBusy(false);
+      setBusyLabel('');
+    }
+  }, [adoptMediaUrl, store]);
 
   const handleSplitConfirm = useCallback(
     (req: SplitRequest) => {
@@ -410,6 +533,9 @@ export default function App() {
         });
         parts.push(`${livePkg.validation.overflowCueIds.length} 条字幕超过最大行数（${texts.join('、')}）`);
       }
+      if (livePkg.validation.wordTimingIssueCueIds.length > 0) {
+        parts.push(`${livePkg.validation.wordTimingIssueCueIds.length} 条字幕的逐词计时未解决（有待计时词片或区间越界/交叠），未解决映射不发布`);
+      }
       if (livePkg.validation.trackIssues.length > 0) parts.push(livePkg.validation.trackIssues[0].message);
       store.toast(`阻止发布：${parts.join('；')}。请调整后再导出（不会删字或缩字）`, 'error');
       return;
@@ -475,7 +601,14 @@ export default function App() {
       const d = store.docRef.current;
       return {
         revision: d?.revision ?? null,
-        cues: d?.cues.map((c) => ({ id: c.id, startMs: c.startMs, endMs: c.endMs, text: c.text, source: c.source.kind })) ?? [],
+        cues: d?.cues.map((c) => ({
+          id: c.id,
+          startMs: c.startMs,
+          endMs: c.endMs,
+          text: c.text,
+          source: c.source.kind,
+          wordTimingStatus: c.wordTiming?.status ?? null,
+        })) ?? [],
         timeMs: player.timeRef.current,
         seeking: player.seeking,
         // MediaRecorder 生成的 WebM 可能不写 duration 元数据（v.duration=NaN），
@@ -485,6 +618,11 @@ export default function App() {
         playing: player.playing,
         fontReady: fontReadyRef.current,
         selectedId,
+        // 卡拉OK当前命中词（与画布 data-active-segment 同源；间隙/停顿为 null）
+        activeSegmentId: (() => {
+          const cue = visibleCueAt(d?.cues ?? [], player.timeRef.current);
+          return cue?.wordTiming ? highlightedSegmentAt(cue.wordTiming, player.timeRef.current)?.id ?? null : null;
+        })(),
       };
     },
     getVisibleCueId: () => visibleCueAt(store.docRef.current?.cues ?? [], player.timeRef.current)?.id ?? null,
@@ -532,6 +670,81 @@ export default function App() {
     redo: () => store.redo(),
     setSelected: (id: string | null) => setSelectedId(id),
     openSplit: (id: string) => setSplitCueId(id),
+    // ---- 逐词计时调试 API ----
+    wtLoadSample: () => void handleLoadKaraokeSample(),
+    wtInit: (cueId: string) => wordHandlers.onInit(cueId),
+    wtGet: (cueId: string) => {
+      const d = store.docRef.current;
+      const cue = d?.cues.find((c) => c.id === cueId);
+      if (!cue) return null;
+      return {
+        revision: d!.revision,
+        cueId,
+        parent: [cue.startMs, cue.endMs],
+        text: cue.text,
+        timing: cue.wordTiming
+          ? {
+              status: cue.wordTiming.status,
+              pendingRange: cue.wordTiming.pendingRange ?? null,
+              segments: cue.wordTiming.segments.map((s) => ({
+                id: s.id,
+                kind: s.kind,
+                text: s.text,
+                graphemeStart: s.graphemeStart,
+                graphemeEnd: s.graphemeEnd,
+                startMs: s.startMs,
+                endMs: s.endMs,
+                timed: s.timed,
+                pauses: s.pauses ?? null,
+              })),
+            }
+          : null,
+      };
+    },
+    wtSetRange: (cueId: string, segmentId: string, patch: { startMs?: number; endMs?: number }) => {
+      const err = wordHandlers.onSetRange(cueId, segmentId, patch);
+      return err ? { ok: false, error: err } : { ok: true };
+    },
+    wtApplyBoundaries: (cueId: string, boundaries: number[]) => {
+      const err = wordHandlers.onApplyBoundaries(cueId, boundaries);
+      return err ? { ok: false, error: err } : { ok: true };
+    },
+    wtMoveBoundary: (cueId: string, boundaryIndex: number, ms: number) => {
+      const err = wordHandlers.onMoveBoundary(cueId, boundaryIndex, ms);
+      return err ? { ok: false, error: err } : { ok: true };
+    },
+    wtSplit: (cueId: string, segmentId: string, graphemeOffset: number, splitMs: number) => {
+      const err = wordHandlers.onSplitWord(cueId, segmentId, graphemeOffset, splitMs);
+      return err ? { ok: false, error: err } : { ok: true };
+    },
+    wtMerge: (cueId: string, firstId: string, secondId: string) => {
+      const err = wordHandlers.onMergeWords(cueId, firstId, secondId);
+      return err ? { ok: false, error: err } : { ok: true };
+    },
+    wtValidate: (cueId: string) => {
+      const d = store.docRef.current;
+      const cue = d?.cues.find((c) => c.id === cueId);
+      if (!cue?.wordTiming) return null;
+      return validateWordTiming(cue.wordTiming, cue.startMs, cue.endMs).map((i) => ({ code: i.code, message: i.message, segmentId: i.segmentId ?? null }));
+    },
+    wtHighlightAt: (cueId: string, tMs: number) => {
+      const d = store.docRef.current;
+      const cue = d?.cues.find((c) => c.id === cueId);
+      if (!cue?.wordTiming) return null;
+      return highlightedSegmentAt(cue.wordTiming, tMs)?.id ?? null;
+    },
+    /** 捕获一次预览令牌；后续若文档修订变化，则旧预览必须判定为过期、不得发布。 */
+    wtCapturePreview: (cueId: string) => {
+      const d = store.docRef.current;
+      const cue = d?.cues.find((c) => c.id === cueId);
+      if (!cue?.wordTiming) return null;
+      return { cueId, revision: d!.revision, segmentIds: cue.wordTiming.segments.map((s) => s.id), status: cue.wordTiming.status };
+    },
+    wtIsPreviewStale: (token: { cueId: string; revision: number }) => {
+      const d = store.docRef.current;
+      if (!d) return true;
+      return d.revision !== token.revision;
+    },
   };
   // 每次渲染后把最新 API 对象挂到 window（方法闭包始终读到最新 ref/state）
   useEffect(() => {
@@ -542,6 +755,10 @@ export default function App() {
   const splitDialogCue = store.doc?.cues.find((c) => c.id === splitCueId) ?? null;
   const mergePairForSelected = selectedCue ? findMergePair(store.doc?.cues ?? [], selectedCue.id) : null;
   const visibleCue = store.doc ? visibleCueAt(store.doc.cues, player.timeMs) : null;
+  // 卡拉OK：只高亮实际命中的词片；静默间隙/空白段/停顿标记内一律为 null
+  const highlightedSegment =
+    visibleCue?.wordTiming ? highlightedSegmentAt(visibleCue.wordTiming, player.timeMs) : null;
+  const activeSegmentId = highlightedSegment?.id ?? null;
 
   return (
     <div className="app-root">
@@ -557,6 +774,7 @@ export default function App() {
           onImportFile={(f) => void handleImportFile(f)}
           onGenerate={() => void handleGenerate()}
           onLoadSample={() => void handleLoadSample()}
+          onLoadKaraoke={() => void handleLoadKaraokeSample()}
           onUndo={store.undo}
           onRedo={store.redo}
           onSave={() => void store.flushSave()}
@@ -567,7 +785,13 @@ export default function App() {
 
       <main className="workspace">
         <section className="left-col">
-          <PlayerStage player={player} doc={store.doc} layouts={layouts} mediaUrl={mediaUrl} />
+          <PlayerStage
+            player={player}
+            doc={store.doc}
+            layouts={layouts}
+            mediaUrl={mediaUrl}
+            highlightedSegment={highlightedSegment}
+          />
           <Transport player={player} durationMs={durationMs} />
           {store.doc && (
             <Timeline
@@ -619,6 +843,15 @@ export default function App() {
                 onMergeNext={handleMergeNext}
               />
 
+              {selectedCue && (
+                <WordTimingPanel
+                  cue={selectedCue}
+                  timeMs={player.timeMs}
+                  activeSegmentId={visibleCue?.id === selectedCue.id ? activeSegmentId : null}
+                  {...wordHandlers}
+                />
+              )}
+
               <SettingsPanel
                 settings={store.doc.settings}
                 onChange={handleSettingsChange}
@@ -650,6 +883,7 @@ export default function App() {
           onImportFile={(f) => void handleImportFile(f)}
           onGenerate={() => void handleGenerate()}
           onLoadSample={() => void handleLoadSample()}
+          onLoadKaraoke={() => void handleLoadKaraokeSample()}
         />
       )}
 

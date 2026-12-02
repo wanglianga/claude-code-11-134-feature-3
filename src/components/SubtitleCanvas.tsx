@@ -1,11 +1,17 @@
 import { useEffect, useRef } from 'react';
 import type { CueLayout, DisplaySettings, FrameSize, Cue } from '../core/types';
+import type { WordSegment } from '../core/types';
+
+/** 卡拉OK命中词的高亮色（暖黄）；静默间隙/空白段保持字幕原色，绝不发亮。 */
+export const KARAOKE_HIGHLIGHT_COLOR = '#ffd54a';
 
 interface SubtitleCanvasProps {
   frame: FrameSize;
   settings: DisplaySettings;
   layout: CueLayout | undefined;
   visible: Cue | null;
+  /** 当前媒体时刻实际命中的词片（停顿/间隙/未计时词为 null） */
+  highlightedSegment: WordSegment | null;
   /** 画布 CSS 盒在舞台中的位置（对齐 object-fit:contain 后的实际视频画面） */
   cssRect: { x: number; y: number; width: number; height: number };
 }
@@ -33,7 +39,7 @@ function roundRectPath(
  * CSS 尺寸对齐视频实际渲染矩形；文字与框按实测断行结果绘制，
  * 与导出 JSON 中的 lines/widthPx 同源。
  */
-export function SubtitleCanvas({ frame, settings, layout, visible, cssRect }: SubtitleCanvasProps) {
+export function SubtitleCanvas({ frame, settings, layout, visible, highlightedSegment, cssRect }: SubtitleCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -82,7 +88,6 @@ export function SubtitleCanvas({ frame, settings, layout, visible, cssRect }: Su
     // 文字（使用与测量完全相同的 font 字符串）
     ctx.save();
     ctx.font = layout.fontString;
-    ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = settings.box.color;
     if (box.shadow) {
@@ -90,12 +95,29 @@ export function SubtitleCanvas({ frame, settings, layout, visible, cssRect }: Su
       ctx.shadowBlur = Math.max(2, frame.height / 220);
       ctx.shadowOffsetY = Math.max(1, frame.height / 260);
     }
-    layout.lines.forEach((line, i) => {
+    layout.detailedLines.forEach((line, i) => {
       const y = boxY + box.paddingY + lineHeight * (i + 0.5);
-      ctx.fillText(line.text, frame.width / 2, y);
+      if (!highlightedSegment) {
+        // 无逐词高亮：整行一次性绘制（与测量路径完全一致）
+        ctx.textAlign = 'center';
+        ctx.fillStyle = settings.box.color;
+        ctx.fillText(line.text, frame.width / 2, y);
+        return;
+      }
+      // 卡拉OK：逐字素落位绘制，命中词片覆盖的字素换高亮色；静默间隙不发亮
+      ctx.textAlign = 'left';
+      let cursorX = frame.width / 2 - line.width / 2;
+      for (const glyph of line.glyphs) {
+        const inHit =
+          glyph.graphemeIndex >= highlightedSegment.graphemeStart &&
+          glyph.graphemeIndex < highlightedSegment.graphemeEnd;
+        ctx.fillStyle = inHit ? KARAOKE_HIGHLIGHT_COLOR : settings.box.color;
+        ctx.fillText(glyph.grapheme, cursorX, y);
+        cursorX += glyph.width;
+      }
     });
     ctx.restore();
-  }, [frame, settings, layout, visible]);
+  }, [frame, settings, layout, visible, highlightedSegment]);
 
   const style: React.CSSProperties =
     cssRect.width > 0 && cssRect.height > 0
@@ -110,6 +132,7 @@ export function SubtitleCanvas({ frame, settings, layout, visible, cssRect }: Su
       height={frame.height}
       style={style}
       data-testid="subtitle-canvas"
+      data-active-segment={highlightedSegment?.id ?? ''}
       aria-hidden="true"
     />
   );

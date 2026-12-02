@@ -2,6 +2,11 @@
 import type { Cue, Ms, ProjectDoc } from './types';
 import { sortCuesByStart, validateCueInterval } from './time';
 import { segmentGraphemes, splitTextAtGrapheme } from './grapheme';
+import {
+  clampTimingToParent,
+  mergeTimingForCueMerge,
+  splitTimingForCueSplit,
+} from './wordTiming';
 import { uid } from './uid';
 
 export interface OpResult {
@@ -26,6 +31,10 @@ export function editCueTimes(
   };
   const issues = validateCueInterval(candidate, cues, mediaDurationMs);
   if (issues.length > 0) return { ok: false, error: issues[0].message };
+  // 父句范围变化：词片夹紧到新范围，越界/被裁剪的词进入待重新计时（未解决不发布）
+  if (target.wordTiming && (candidate.startMs !== target.startMs || candidate.endMs !== target.endMs)) {
+    candidate.wordTiming = clampTimingToParent(target.wordTiming, candidate.startMs, candidate.endMs);
+  }
   return {
     ok: true,
     cues: cues.map((c) => (c.id === cueId ? candidate : c)),
@@ -69,19 +78,29 @@ export function splitCue(cues: readonly Cue[], req: SplitRequest): OpResult & { 
     graphemeIndex: req.graphemeIndex,
   };
 
+  const leftId = uid('cue');
+  const rightId = uid('cue');
+
+  // 逐词计时随父句在同一字素边界/时刻切开；跨边界的词被裁剪并进入待重新计时
+  const timingPair = cue.wordTiming
+    ? splitTimingForCueSplit(cue.wordTiming, req.graphemeIndex, req.splitMs, leftId, rightId)
+    : null;
+
   const left: Cue = {
-    id: uid('cue'),
+    id: leftId,
     startMs: cue.startMs,
     endMs: req.splitMs,
     text: parts.left,
     source,
+    ...(timingPair ? { wordTiming: timingPair.left } : {}),
   };
   const right: Cue = {
-    id: uid('cue'),
+    id: rightId,
     startMs: req.splitMs,
     endMs: cue.endMs,
     text: parts.right,
     source,
+    ...(timingPair ? { wordTiming: timingPair.right } : {}),
   };
 
   const next = cues.flatMap((c) => (c.id === cue.id ? [left, right] : [c]));
@@ -126,12 +145,20 @@ export function mergeCues(cues: readonly Cue[], earlierId: string, laterId: stri
     };
   }
 
+  const mergedId = uid('cue');
+  const mergedText = `${a.text}\n${b.text}`;
+  // 两段逐词计时保留身份与绝对时标；接缝换行建为显式空白段（无高亮）
+  const mergedTiming =
+    a.wordTiming || b.wordTiming
+      ? mergeTimingForCueMerge(a.wordTiming, b.wordTiming, segmentGraphemes(a.text).length, mergedId)
+      : undefined;
   const merged: Cue = {
-    id: uid('cue'),
+    id: mergedId,
     startMs: a.startMs,
     endMs: b.endMs,
-    text: `${a.text}\n${b.text}`,
+    text: mergedText,
     source: { kind: 'merge', childIds: [a.id, b.id] },
+    ...(mergedTiming ? { wordTiming: mergedTiming } : {}),
   };
   const next = cues.filter((c) => c.id !== a.id && c.id !== b.id).concat(merged);
   return { ok: true, cues: sortCuesByStart(next) };

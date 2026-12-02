@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { planClampDrag, planCascadeDrag, planDragBundle } from '../src/core/drag';
+import { applyBoundaryArray, mergeAdjacentWords, tokenizeWords } from '../src/core/wordTiming';
 import type { Cue } from '../src/core/types';
 
 const A: Cue = { id: 'cue-A', startMs: 0, endMs: 1000, text: 'A句', source: { kind: 'original' } };
@@ -125,5 +126,23 @@ describe('拖动边界与拒绝规则', () => {
     const a = plan.resultCues.find((c) => c.id === 'cue-A')!;
     expect(a.text).toBe('带\n换行');
     expect(a.source.kind).toBe('split');
+  });
+
+  it('整句拖动时逐词计时（含停顿标记）随整句等距偏移，相对关系不变', () => {
+    const t = tokenizeWords('hello world', 'cue-A');
+    const withTiming = applyBoundaryArray(t, [0, 400, 700, 1000], 0, 1000).timing!;
+    const tagged: Cue = { ...A, wordTiming: withTiming };
+    const plan = planClampDrag([tagged, B], 'cue-A', 2500, MEDIA);
+    const a = plan.resultCues.find((c) => c.id === 'cue-A')!;
+    expect(a.wordTiming!.segments.map((s) => [s.startMs, s.endMs])).toEqual([
+      [1000, 1400],
+      [1400, 1700],
+      [1700, 2000],
+    ]);
+    // 停顿标记也整体等距偏移
+    const merged = mergeAdjacentWords(withTiming, withTiming.segments[0].id, withTiming.segments[2].id).timing!;
+    const plan2 = planCascadeDrag([{ ...A, wordTiming: merged }, B], 'cue-A', 2500, MEDIA);
+    const a2 = plan2.resultCues.find((c) => c.id === 'cue-A')!;
+    expect(a2.wordTiming!.segments[0].pauses).toEqual([{ startMs: 2900, endMs: 3200 }]);
   });
 });

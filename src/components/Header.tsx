@@ -11,6 +11,7 @@ interface HeaderProps {
   onImportFile: (file: File) => void;
   onGenerate: () => void;
   onLoadSample: () => void;
+  onLoadKaraoke: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSave: () => void;
@@ -59,6 +60,9 @@ export function Header(props: HeaderProps) {
         </button>
         <button type="button" className="btn btn-ghost" data-testid="btn-sample" onClick={props.onLoadSample} disabled={props.busy}>
           🧪 规范示例
+        </button>
+        <button type="button" className="btn btn-ghost" data-testid="btn-karaoke" onClick={props.onLoadKaraoke} disabled={props.busy} title="逐词计时：A[0,500)、静默[500,800)、B[800,1600)">
+          🎤 逐词示例
         </button>
         <span className="header-divider" />
         <button type="button" className="btn btn-icon" data-testid="btn-undo" onClick={props.onUndo} disabled={!props.canUndo} title="撤销 Ctrl+Z">

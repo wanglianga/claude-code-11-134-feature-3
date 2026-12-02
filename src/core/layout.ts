@@ -10,7 +10,7 @@
  *  5. 超过 maxLines 只产出 overflow 标记并由上层阻止发布，不删字、不缩字。
  */
 import { segmentGraphemes, isAsciiWordChar } from './grapheme';
-import type { CueLayout, DisplaySettings, LayoutLine } from './types';
+import type { CueLayout, DetailedLine, DisplaySettings, LayoutLine, PlacedGlyph } from './types';
 import { buildFontString, getFontOption } from './types';
 
 /** 测量器：输入文本片段，返回当前字体下的宽度（逻辑像素）。 */
@@ -30,14 +30,15 @@ interface LineItem {
   text: string;
   width: number;
   isSpace: boolean;
+  glyphs: PlacedGlyph[];
 }
 
 class LineBuilder {
   items: LineItem[] = [];
   width = 0;
 
-  append(text: string, width: number, isSpace = false): void {
-    this.items.push({ text, width, isSpace });
+  append(text: string, width: number, glyphs: PlacedGlyph[], isSpace = false): void {
+    this.items.push({ text, width, isSpace, glyphs });
     this.width += width;
   }
 
@@ -56,6 +57,11 @@ class LineBuilder {
   toLine(): LayoutLine {
     return { text: this.items.map((i) => i.text).join(''), width: this.width };
   }
+
+  toDetailedLine(): DetailedLine {
+    const glyphs = this.items.flatMap((i) => i.glyphs);
+    return { text: this.items.map((i) => i.text).join(''), width: this.width, glyphs };
+  }
 }
 
 /** 仅当整个字素就是单个 ASCII 非空白字符时，才算 ASCII 词的组成单元；
@@ -64,25 +70,34 @@ function isAsciiGrapheme(g: string): boolean {
   return g.length === 1 && isAsciiWordChar(g);
 }
 
-/** 把一个段落（不含硬换行符）排成若干行。 */
-function layoutParagraph(paragraph: string, measure: TextMeasurer, contentWidth: number): LayoutLine[] {
+/** 把一个段落（不含硬换行符）排成若干行，并记录每个字素的全局索引与实测宽度。 */
+function layoutParagraphDetailed(
+  paragraph: string,
+  measure: TextMeasurer,
+  contentWidth: number,
+  baseIndex: number,
+): DetailedLine[] {
   const graphemes = segmentGraphemes(paragraph);
-  const lines: LayoutLine[] = [];
+  const lines: DetailedLine[] = [];
   let cur = new LineBuilder();
 
   const finishLine = (): void => {
     cur.trimTrailingSpaces();
-    lines.push(cur.toLine());
+    lines.push(cur.toDetailedLine());
     cur = new LineBuilder();
   };
 
   let i = 0;
   while (i < graphemes.length) {
     const g = graphemes[i];
+    const globalIndex = baseIndex + i;
 
     // 空白字素（空格/制表等）：行首丢弃，否则作为可断行的间隙附加
     if (g === ' ' || g === '\t' || g === '\r') {
-      if (!cur.isEmpty()) cur.append(g, measure.measure(g), true);
+      if (!cur.isEmpty()) {
+        const w = measure.measure(g);
+        cur.append(g, w, [{ graphemeIndex: globalIndex, grapheme: g, width: w, isSpace: true }], true);
+      }
       i += 1;
       continue;
     }
@@ -97,25 +112,31 @@ function layoutParagraph(paragraph: string, measure: TextMeasurer, contentWidth:
       }
       const word = wordChars.join('');
       const wordWidth = measure.measure(word);
+      const wordGlyphs: PlacedGlyph[] = wordChars.map((ch, k) => ({
+        graphemeIndex: baseIndex + i + k,
+        grapheme: ch,
+        width: measure.measure(ch),
+        isSpace: false,
+      }));
 
       if (wordWidth <= contentWidth) {
         // 普通 ASCII 词：整体放置；放不下就整词移到下一行（词边界换行）
         if (cur.width + wordWidth <= contentWidth || cur.isEmpty()) {
-          cur.append(word, wordWidth);
+          cur.append(word, wordWidth, wordGlyphs);
         } else {
           finishLine();
-          cur.append(word, wordWidth);
+          cur.append(word, wordWidth, wordGlyphs);
         }
       } else {
         // 该 ASCII 词自身宽过整行 → 逐字素拆，仍按从左到右尽量装满
-        for (const ch of wordChars) {
-          const cw = measure.measure(ch);
+        for (const glyph of wordGlyphs) {
+          const cw = glyph.width;
           if (cur.isEmpty() || cur.width + cw <= contentWidth) {
-            cur.append(ch, cw);
+            cur.append(glyph.grapheme, cw, [glyph]);
           } else {
             finishLine();
             // 单个 ASCII 字素理论上不会宽过整行；极端情况下也强制放置（不拆字素）
-            cur.append(ch, cw);
+            cur.append(glyph.grapheme, cw, [glyph]);
           }
         }
       }
@@ -125,34 +146,44 @@ function layoutParagraph(paragraph: string, measure: TextMeasurer, contentWidth:
 
     // 其他字素（CJK、组合字符簇、emoji、全角标点等）：每个字素为不可拆原子，贪心填充
     const w = measure.measure(g);
+    const glyph: PlacedGlyph = { graphemeIndex: globalIndex, grapheme: g, width: w, isSpace: false };
     if (cur.isEmpty() || cur.width + w <= contentWidth) {
-      cur.append(g, w);
+      cur.append(g, w, [glyph]);
     } else {
       finishLine();
-      cur.append(g, w);
+      cur.append(g, w, [glyph]);
     }
     i += 1;
   }
 
   if (!cur.isEmpty()) {
     cur.trimTrailingSpaces();
-    lines.push(cur.toLine());
+    lines.push(cur.toDetailedLine());
   }
   return lines;
 }
 
 /** 排版整段字幕文本（含硬换行）。空文本返回 0 行；纯空段落保留为空行。 */
-export function layoutText(text: string, measure: TextMeasurer, options: LayoutOptions): LayoutLine[] {
+export function layoutTextDetailed(text: string, measure: TextMeasurer, options: LayoutOptions): DetailedLine[] {
   const paragraphs = text.split('\n');
-  const all: LayoutLine[] = [];
-  for (const p of paragraphs) {
-    if (p.length === 0) {
-      all.push({ text: '', width: 0 });
+  const all: DetailedLine[] = [];
+  let baseIndex = 0;
+  for (let p = 0; p < paragraphs.length; p += 1) {
+    const para = paragraphs[p];
+    if (para.length === 0) {
+      all.push({ text: '', width: 0, glyphs: [] });
     } else {
-      all.push(...layoutParagraph(p, measure, options.contentWidth));
+      all.push(...layoutParagraphDetailed(para, measure, options.contentWidth, baseIndex));
     }
+    // 下一段之前：本段全部字素 + 段落间的一个 '\n'
+    baseIndex += segmentGraphemes(para).length + 1;
   }
   return all;
+}
+
+/** 排版整段字幕文本（含硬换行）。空文本返回 0 行；纯空段落保留为空行。 */
+export function layoutText(text: string, measure: TextMeasurer, options: LayoutOptions): LayoutLine[] {
+  return layoutTextDetailed(text, measure, options).map(({ text: lineText, width }) => ({ text: lineText, width }));
 }
 
 /** 根据画幅与字幕框设置计算可用文本宽度（逻辑像素）。 */
@@ -173,19 +204,21 @@ export function layoutCue(
   const fontString = buildFontString(settings);
   const contentWidth = computeContentWidth(settings, frameWidth);
   const lineHeight = Math.round(settings.fontSize * settings.lineHeightRatio);
-  const lines = layoutText(text, measurer, {
+  const detailedLines = layoutTextDetailed(text, measurer, {
     contentWidth,
     maxLines: settings.maxLines,
     lineHeight,
     fontReady,
     fontString,
   });
+  const lines: LayoutLine[] = detailedLines.map(({ text: lineText, width }) => ({ text: lineText, width }));
   const graphemes = segmentGraphemes(text);
   const maxLineWidth = lines.reduce((m, l) => Math.max(m, l.width), 0);
   return {
     cueId,
     graphemes,
     lines,
+    detailedLines,
     contentWidth,
     maxLineWidth,
     lineHeight,

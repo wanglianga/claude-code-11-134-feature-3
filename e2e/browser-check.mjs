@@ -337,6 +337,216 @@ try {
   st = await state();
   check('撤销按钮回退新增（条数与修订复原）', st.revision === revBeforeAdd && st.cues.length === 2,
     `rev=${st.revision} n=${st.cues.length}`);
+
+  // ================= 逐词计时（卡拉OK） =================
+  const loadKaraoke = async () => {
+    await page.evaluate(() => window.__WB__.wtLoadSample());
+    await page.waitForFunction(
+      () => {
+        const s = window.__WB__?.getState();
+        return s && s.cues.length === 1 && s.cues[0].id === 'cue-K' && s.durationMs > 4000;
+      },
+      null, { timeout: 90000 },
+    );
+    await page.waitForFunction(() => window.__WB__.getState().fontReady === true, null, { timeout: 15000 });
+    await sleep(400);
+  };
+  const wtGet = async () => page.evaluate((id) => window.__WB__.wtGet(id), 'cue-K');
+  const wtHL = async (t) => page.evaluate(({ id, t }) => window.__WB__.wtHighlightAt(id, t), { id: 'cue-K', t });
+
+  await loadKaraoke();
+  let wt = await wtGet();
+  check('逐词示例：整句[0,2000) 三段（词/空白/词）与固定区间',
+    wt.parent.join(',') === '0,2000' &&
+    wt.timing.segments.map((s) => `${s.kind}:${s.startMs}-${s.endMs}`).join('|') === 'word:0-500|space:500-800|word:800-1600',
+    JSON.stringify(wt.timing.segments));
+  const idA = wt.timing.segments[0].id;
+  const idGap = wt.timing.segments[1].id;
+  const idB = wt.timing.segments[2].id;
+
+  check('t=499 亮 A；t=500 无高亮（A 半开出点+静默开始）', (await wtHL(499)) === idA && (await wtHL(500)) === null);
+  check('t=700 静默间隙不亮任何词', (await wtHL(700)) === null);
+  check('t=800 精确亮 B；t=1600 句尾静默无高亮', (await wtHL(800)) === idB && (await wtHL(1600)) === null);
+
+  // 画布 data-active-segment 与高亮纯函数同源
+  await wbCall('seek', 700); await waitSettledTime(700);
+  check('画布 t=700 无命中词属性', (await page.locator('[data-testid=subtitle-canvas]').getAttribute('data-active-segment')) === '');
+  check('getState t=700 activeSegmentId=null', (await state()).activeSegmentId === null);
+  await wbCall('seek', 800); await waitSettledTime(800);
+  check('画布 t=800 命中 B（卡拉OK着色）',
+    (await page.locator('[data-testid=subtitle-canvas]').getAttribute('data-active-segment')) === idB);
+  check('getState t=800 activeSegmentId=B', (await state()).activeSegmentId === idB);
+  await page.screenshot({ path: `${SHOT_DIR}/10-karaoke-b-highlight.png` });
+
+  // 拖动空档右边界到 900：B 开始 900、结束保持 1600（时长 700）
+  let mv = await page.evaluate(() => window.__WB__.wtMoveBoundary('cue-K', 2, 900));
+  check('拖空档右边界到 900 成功', mv.ok === true, JSON.stringify(mv));
+  wt = await wtGet();
+  check('修改后空档 [500,900)（400ms）',
+    wt.timing.segments[1].startMs === 500 && wt.timing.segments[1].endMs === 900);
+  check('B 变为 [900,1600)（结束保持 1600，时长 700ms）',
+    wt.timing.segments[2].startMs === 900 && wt.timing.segments[2].endMs === 1600 &&
+    wt.timing.segments[2].endMs - wt.timing.segments[2].startMs === 700);
+  check('拖动后 t=899 仍静默、t=900 亮 B', (await wtHL(899)) === null && (await wtHL(900)) === idB);
+
+  // 真实鼠标拖动面板共享边界手柄 900 → 1000
+  await page.evaluate((id) => window.__WB__.setSelected(id), 'cue-K');
+  await page.waitForSelector('[data-testid=wt-panel]', { timeout: 5000 });
+  await page.locator('[data-testid=wt-strip]').scrollIntoViewIfNeeded();
+  await sleep(200);
+  const stripBox = await page.locator('[data-testid=wt-strip] .wt-strip').boundingBox();
+  const h2 = await page.locator('[data-testid=wt-boundary][data-boundary-index="2"]').boundingBox();
+  const xAtK = (ms) => stripBox.x + (ms / 2000) * stripBox.width;
+  await page.mouse.move(h2.x + 3, h2.y + h2.height / 2);
+  await page.mouse.down();
+  for (const frac of [0.3, 0.6, 1]) await page.mouse.move(h2.x + 3 + (xAtK(1000) - (h2.x + 3)) * frac, h2.y + h2.height / 2, { steps: 3 });
+  await page.mouse.up();
+  await sleep(200);
+  wt = await wtGet();
+  check('真实鼠标拖共享边界：空档[500,1000) B[1000,1600)',
+    wt.timing.segments[1].endMs === 1000 && wt.timing.segments[2].startMs === 1000 &&
+    wt.timing.segments[2].endMs === 1600, JSON.stringify(wt.timing.segments.map((s) => [s.startMs, s.endMs])));
+
+  // 显式区间留空档：B 入点拖后，空档不被伸长；交叠被拒绝
+  let sr = await page.evaluate(() => window.__WB__.wtSetRange('cue-K', window.__WB__.wtGet('cue-K').timing.segments[2].id, { startMs: 1100 }));
+  check('显式区间编辑成功且相邻空档保持不变', sr.ok && (await wtGet()).timing.segments[1].endMs === 1000);
+  check('显式空档 [1000,1100) 不高亮', (await wtHL(1050)) === null);
+  const invalidRange = await page.evaluate(() => window.__WB__.wtSetRange('cue-K', window.__WB__.wtGet('cue-K').timing.segments[2].id, { startMs: 400 }));
+  check('与相邻词交叠被拒绝', invalidRange.ok === false && /交叠/.test(invalidRange.error), invalidRange.error);
+
+  // 边界数组：含空档时输入禁用；恢复连续后可派生
+  check('含空档时边界数组输入禁用', (await page.locator('[data-testid=wt-boundary-input]').isDisabled()) === true);
+  const bb = await page.evaluate(() => window.__WB__.wtApplyBoundaries('cue-K', [0, 500, 800, 1600]));
+  check('边界数组恢复连续区间（共享边界表示）', bb.ok === true, JSON.stringify(bb));
+  wt = await wtGet();
+  check('派生后三段连续且 B=[800,1600)',
+    wt.timing.segments.map((s) => `${s.startMs}-${s.endMs}`).join('|') === '0-500|500-800|800-1600');
+  const badBoundary = await page.evaluate(() => window.__WB__.wtApplyBoundaries('cue-K', [0, 500, 500, 1600]));
+  check('非严格递增边界数组被拒绝', badBoundary.ok === false);
+
+  // 词拆分：用户必须给新的内部时刻 + 字素边界
+  await loadKaraoke();
+  await page.evaluate((id) => window.__WB__.setText(id, 'hello world'), 'cue-K');
+  await sleep(200);
+  wt = await wtGet();
+  check('改字后整体进入待重新计时（pending）', wt.timing.status === 'pending');
+  const helloSeg = wt.timing.segments[0];
+  const fillTiming = await page.evaluate(() => window.__WB__.wtApplyBoundaries('cue-K', [0, 700, 1200, 2000]));
+  check('重新计时：3 片边界数组应用成功', fillTiming.ok === true, JSON.stringify(fillTiming));
+  const splitOk = await page.evaluate(({ id, sid }) => window.__WB__.wtSplit(id, sid, 2, 300), { id: 'cue-K', sid: helloSeg.id });
+  check('拆词：hello 在字素边界 2、时刻 300 拆为 he/llo', splitOk.ok === true, JSON.stringify(splitOk));
+  wt = await wtGet();
+  check('拆分后两词在 300ms 连续且身份稳定（左片保留原 id）',
+    wt.timing.segments[0].text === 'he' && wt.timing.segments[1].text === 'llo' &&
+    wt.timing.segments[0].id === helloSeg.id &&
+    wt.timing.segments[0].endMs === 300 && wt.timing.segments[1].startMs === 300);
+  const splitBad1 = await page.evaluate(({ id, sid }) => window.__WB__.wtSplit(id, sid, 0, 300), { id: 'cue-K', sid: helloSeg.id });
+  check('拆词拒绝非内部字素边界', splitBad1.ok === false);
+
+  // 合并相邻词且中间有静默 → 内部停顿标记，不伪造连续高亮
+  await loadKaraoke();
+  const mergeR = await page.evaluate(({ id, a, b }) => window.__WB__.wtMerge(id, a, b), { id: 'cue-K', a: idA, b: idB });
+  check('A/B 合并成功（吸收空白段）', mergeR.ok === true, JSON.stringify(mergeR));
+  wt = await wtGet();
+  const mergedSeg = wt.timing.segments[0];
+  check('合并词文本为 A B 且停顿标记 [500,800) 保留',
+    mergedSeg.text === 'A B' && JSON.stringify(mergedSeg.pauses) === JSON.stringify([{ startMs: 500, endMs: 800 }]));
+  check('停顿区间 t=500/700 不高亮，t=800 仍亮合并词',
+    (await wtHL(500)) === null && (await wtHL(700)) === null && (await wtHL(800)) === mergedSeg.id);
+
+  // 文字变更身份复用 + 重复同词不继承
+  await loadKaraoke();
+  const before = await wtGet();
+  await page.evaluate((id) => window.__WB__.setText(id, 'A C'), 'cue-K');
+  await sleep(200);
+  wt = await wtGet();
+  const keptA = wt.timing.segments.find((s) => s.text === 'A');
+  const newC = wt.timing.segments.find((s) => s.text === 'C');
+  check('身份复用：A 身份与时标保留', keptA.id === before.timing.segments[0].id && keptA.startMs === 0 && keptA.endMs === 500);
+  check('变化词 C 为新身份且未计时，整句 pending', newC.id !== before.timing.segments[2].id && newC.timed === false && wt.timing.status === 'pending');
+  await page.evaluate((id) => window.__WB__.setText(id, 'B X'), 'cue-K');
+  await sleep(200);
+  wt = await wtGet();
+  check('重复同词不继承另一处时标：句首 B 是新的未计时词片',
+    wt.timing.segments[0].text === 'B' && wt.timing.segments[0].timed === false &&
+    wt.timing.segments[0].id !== before.timing.segments[2].id);
+
+  // 组合字符与跨词粘贴：词片仍按字素边界完整覆盖原文
+  await page.evaluate((id) => window.__WB__.setText(id, 'café 世界 alpha'), 'cue-K');
+  await sleep(200);
+  wt = await wtGet();
+  check('组合字符/跨词粘贴后词片拼接恰好覆盖原文一次',
+    wt.timing.segments.map((s) => s.text).join('') === 'café 世界 alpha' &&
+    wt.timing.segments[0].graphemeEnd - wt.timing.segments[0].graphemeStart === 4);
+
+  // 删除词：'A B' → 'A'，剩余词保留身份与时标，被删词片与空白段消失且覆盖完整
+  await loadKaraoke();
+  const beforeDel = await wtGet();
+  await page.evaluate((id) => window.__WB__.setText(id, 'A'), 'cue-K');
+  await sleep(200);
+  wt = await wtGet();
+  check('删除词后只保留 A（身份/时标不变），覆盖仍完整且可发布',
+    wt.timing.segments.length === 1 &&
+    wt.timing.segments[0].id === beforeDel.timing.segments[0].id &&
+    wt.timing.segments[0].startMs === 0 && wt.timing.segments[0].endMs === 500 &&
+    wt.timing.segments.map((s) => s.text).join('') === 'A' &&
+    wt.timing.status === 'resolved');
+
+  // 父句缩短 → 范围校验失败、pending、导出被阻止
+  await loadKaraoke();
+  const shortR = await page.evaluate((id) => window.__WB__.commitTime(id, { endMs: 1000 }), 'cue-K');
+  check('父句缩短提交成功', shortR === null, JSON.stringify(shortR));
+  let issues = await page.evaluate((id) => window.__WB__.wtValidate(id), 'cue-K');
+  check('缩短后词时标校验报告问题（未解决不发布）', Array.isArray(issues) && issues.length > 0, JSON.stringify(issues));
+  let wtPkg = await page.evaluate(() => window.__WB__.exportPackage());
+  check('未解决词时标阻止发布 publishable=false',
+    wtPkg.validation.publishable === false && wtPkg.validation.wordTimingIssueCueIds.includes('cue-K'));
+
+  // 旧预览晚到：修订变化后旧预览令牌判定过期
+  await loadKaraoke();
+  const token = await page.evaluate((id) => window.__WB__.wtCapturePreview(id), 'cue-K');
+  await page.evaluate(() => window.__WB__.wtSetRange('cue-K', window.__WB__.wtGet('cue-K').timing.segments[2].id, { endMs: 1500 }));
+  const stale = await page.evaluate((t) => window.__WB__.wtIsPreviewStale(t), token);
+  check('旧预览晚到：修订变化后旧令牌过期', stale === true);
+  const token2 = await page.evaluate((id) => window.__WB__.wtCapturePreview(id), 'cue-K');
+  check('新预览令牌未过期', (await page.evaluate((t) => window.__WB__.wtIsPreviewStale(t), token2)) === false);
+
+  // 面板与时间轴可视化联动
+  await loadKaraoke();
+  await page.evaluate((id) => window.__WB__.setSelected(id), 'cue-K');
+  await page.waitForSelector('[data-testid=wt-panel]', { timeout: 5000 });
+  check('逐词面板渲染 3 个词片行', (await page.locator('[data-testid=wt-seg-row]').count()) === 3);
+  check('时间轴字幕块内渲染词片迷你条（3 个 pip）',
+    (await page.locator('[data-testid=cue-word-strip]').count()) === 1 &&
+    (await page.locator('[data-testid=cue-word-pip]').count()) === 3);
+  check('状态徽标为已解决', (await page.locator('[data-testid=wt-status]').textContent()).includes('已解决'));
+  await wbCall('seek', 800); await waitSettledTime(800);
+  check('迷你条命中 pip 与画布高亮同段',
+    (await page.locator('[data-testid=cue-word-pip].pip-hit').getAttribute('data-seg-id')) === idB);
+  await page.screenshot({ path: `${SHOT_DIR}/11-karaoke-panel.png` });
+
+  // 已解决时导出包含词时标且可发布
+  wtPkg = await page.evaluate(() => window.__WB__.exportPackage());
+  check('已解决词时标随包导出且 publishable=true',
+    wtPkg.validation.publishable === true &&
+    wtPkg.cues[0].wordTiming &&
+    wtPkg.cues[0].wordTiming.segments.length === 3 &&
+    wtPkg.wordTimingRule.speechRecognition === 'none' &&
+    wtPkg.wordTimingRule.gapsNeverHighlight === true,
+    JSON.stringify(wtPkg.validation));
+
+  // 刷新后从 IndexedDB 恢复：词片身份与区间一并还原
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.waitForSelector('[data-testid=welcome-overlay]', { timeout: 15000 });
+  await page.waitForSelector('[data-testid=recovery-card]', { timeout: 8000 });
+  await page.click('[data-testid=btn-recover]');
+  await page.waitForFunction(() => window.__WB__?.getState()?.cues?.length === 1, null, { timeout: 15000 });
+  const restored = await page.evaluate((id) => window.__WB__.wtGet(id), 'cue-K');
+  check('重载恢复后逐词计时完整还原（3 片、区间与状态一致）',
+    restored && restored.timing.segments.length === 3 &&
+    restored.timing.segments.map((s) => `${s.kind}:${s.startMs}-${s.endMs}`).join('|') === 'word:0-500|space:500-800|word:800-1600' &&
+    restored.timing.status === 'resolved',
+    JSON.stringify(restored?.timing?.segments));
 } catch (err) {
   check('E2E 执行无异常', false, err?.stack || String(err));
   await page.screenshot({ path: `${SHOT_DIR}/error.png` }).catch(() => {});
